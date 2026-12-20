@@ -1,5 +1,6 @@
 ﻿using Bit.Core;
 using Bit.Core.Dirt.Reports.Models.Data;
+using Bit.DataMigrations;
 using Bit.Infrastructure.EntityFramework.AdminConsole.Models;
 using Bit.Infrastructure.EntityFramework.Auth.Models;
 using Bit.Infrastructure.EntityFramework.Billing.Models;
@@ -57,6 +58,7 @@ public class DatabaseContext : DbContext
     public DbSet<PamRotationJob> PamRotationJobs { get; set; }
     public DbSet<PamRotationAttempt> PamRotationAttempts { get; set; }
     public DbSet<PamRotationJobTimeoutSweep> PamRotationJobTimeoutSweeps { get; set; }
+    public DbSet<PamPendingAccessEnd> PamPendingAccessEnds { get; set; }
     public DbSet<Device> Devices { get; set; }
     public DbSet<EmergencyAccess> EmergencyAccesses { get; set; }
     public DbSet<Event> Events { get; set; }
@@ -115,6 +117,7 @@ public class DatabaseContext : DbContext
         //  `Infrastructure.EntityFramework` Module. Note to get the assembly we can use a random class
         //   from this module.
         builder.ApplyConfigurationsFromAssembly(typeof(DatabaseContext).Assembly);
+        builder.ApplyConfigurationsFromAssembly(typeof(DataMigrationState).Assembly);
 
         // Going forward use `IEntityTypeConfiguration` in the Configurations folder for managing
         // Entity Framework code first database configurations.
@@ -135,6 +138,7 @@ public class DatabaseContext : DbContext
         var ePamRotationJob = builder.Entity<PamRotationJob>();
         var ePamRotationAttempt = builder.Entity<PamRotationAttempt>();
         var ePamRotationJobTimeoutSweep = builder.Entity<PamRotationJobTimeoutSweep>();
+        var ePamPendingAccessEnd = builder.Entity<PamPendingAccessEnd>();
         var eEmergencyAccess = builder.Entity<EmergencyAccess>();
         var eFolder = builder.Entity<Folder>();
         var eGroup = builder.Entity<Group>();
@@ -232,6 +236,15 @@ public class DatabaseContext : DbContext
             .HasForeignKey(l => l.AccessRequestId)
             .OnDelete(DeleteBehavior.Restrict);
 
+        // No FK to AccessLease, mirroring MSSQL, which rejects a second cascade path from Organization.
+        ePamPendingAccessEnd.HasKey(p => p.AccessLeaseId);
+        ePamPendingAccessEnd.Property(p => p.AccessLeaseId).ValueGeneratedNever();
+        ePamPendingAccessEnd
+            .HasOne<PamRotationConfig>()
+            .WithMany()
+            .HasForeignKey(p => p.RotationConfigId)
+            .OnDelete(DeleteBehavior.Cascade);
+
         eAccessDecision.Property(p => p.Id).ValueGeneratedNever();
         eAccessDecision.HasIndex(p => p.AccessRequestId);
         eAccessDecision
@@ -318,6 +331,8 @@ public class DatabaseContext : DbContext
         ePamRotationJob.HasIndex(p => new { p.RotationConfigId, p.Action });
         ePamRotationJob.HasIndex(p => new { p.Action, p.ExpirationDate });
         ePamRotationJob.HasIndex(p => new { p.ClaimedByAccessConnectorId, p.Action });
+        // Backs the newest-job lookup the config details read performs.
+        ePamRotationJob.HasIndex(p => new { p.RotationConfigId, p.CreationDate, p.Id });
         ePamRotationJob
             .HasOne<PamRotationConfig>()
             .WithMany()
@@ -361,6 +376,15 @@ public class DatabaseContext : DbContext
             //
         }
 
+        if (Database.IsMySql())
+        {
+            // MySQL and MariaDB read double-quoted names as string literals, so the constraint from
+            // PlayItemEntityTypeConfiguration never references a column and rejects every row.
+            builder.Entity<PlayItem>().ToTable(t => t.HasCheckConstraint(
+                "CK_PlayItem_UserOrOrganizationOrProvider",
+                "((CASE WHEN `UserId` IS NOT NULL THEN 1 ELSE 0 END) + (CASE WHEN `OrganizationId` IS NOT NULL THEN 1 ELSE 0 END) + (CASE WHEN `ProviderId` IS NOT NULL THEN 1 ELSE 0 END)) = 1"));
+        }
+
         eCipher.ToTable(nameof(Cipher));
         eCollection.ToTable(nameof(Collection));
         eCollectionCipher.ToTable(nameof(CollectionCipher));
@@ -376,6 +400,7 @@ public class DatabaseContext : DbContext
         ePamRotationJob.ToTable(nameof(PamRotationJob));
         ePamRotationAttempt.ToTable(nameof(PamRotationAttempt));
         ePamRotationJobTimeoutSweep.ToTable(nameof(PamRotationJobTimeoutSweep));
+        ePamPendingAccessEnd.ToTable(nameof(PamPendingAccessEnd));
         eEmergencyAccess.ToTable(nameof(EmergencyAccess));
         eFolder.ToTable(nameof(Folder));
         eGroup.ToTable(nameof(Group));

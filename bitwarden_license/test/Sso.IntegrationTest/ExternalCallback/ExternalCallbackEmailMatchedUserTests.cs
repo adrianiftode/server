@@ -1,4 +1,5 @@
 ﻿using System.Net;
+using AwesomeAssertions;
 using Bit.Core.AdminConsole.OrganizationFeatures.OrganizationUsers.InviteUsers;
 using Bit.Core.AdminConsole.OrganizationFeatures.OrganizationUsers.InviteUsers.Models;
 using Bit.Core.Auth.Repositories;
@@ -62,10 +63,7 @@ public class ExternalCallbackEmailMatchedUserTests
             {
                 user.UsesKeyConnector = true;
             })
-            .WithOrganizationUser(orgUser =>
-            {
-                orgUser.Status = OrganizationUserStatusType.Invited;
-            })
+            .WithOrganizationUser(status: OrganizationUserStatusType.Invited)
             .BuildAsync();
 
         var client = testData.Factory.CreateClient();
@@ -153,12 +151,10 @@ public class ExternalCallbackEmailMatchedUserTests
         var response = await client.GetAsync("/Account/ExternalCallback");
 
         // Assert — 302 to the web vault /login with the expected query-string context.
-        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
-        Assert.NotNull(response.Headers.Location);
+        response.Should().Be302Found()
+            .And.HaveLocation().And.Match("*login*error=ssoOrgMembershipRequired*");
 
         var location = response.Headers.Location!.ToString();
-        Assert.Contains("/login?", location);
-        Assert.Contains("error=ssoOrgMembershipRequired", location);
 
         // The redirect carries the seeded user's email, the org id (stable match key), and
         // the org display name (URL-encoded, for the toast) so the web client can pre-fill
@@ -183,10 +179,7 @@ public class ExternalCallbackEmailMatchedUserTests
         var testData = await new SsoTestDataBuilder()
             .WithSsoConfig()
             .WithUser()
-            .WithOrganizationUser(orgUser =>
-            {
-                orgUser.Status = OrganizationUserStatusType.Invited;
-            })
+            .WithOrganizationUser(status: OrganizationUserStatusType.Invited)
             .BuildAsync();
 
         var client = testData.Factory.CreateClient(new WebApplicationFactoryClientOptions
@@ -254,10 +247,7 @@ public class ExternalCallbackEmailMatchedUserTests
         var testData = await new SsoTestDataBuilder()
             .WithSsoConfig()
             .WithUser()
-            .WithOrganizationUser(orgUser =>
-            {
-                orgUser.Status = OrganizationUserStatusType.Revoked;
-            })
+            .WithOrganizationUser(status: OrganizationUserStatusType.Revoked)
             .BuildAsync();
 
         var client = testData.Factory.CreateClient();
@@ -284,10 +274,7 @@ public class ExternalCallbackEmailMatchedUserTests
         var testData = await new SsoTestDataBuilder()
             .WithSsoConfig()
             .WithUser()
-            .WithOrganizationUser(orgUser =>
-            {
-                orgUser.Status = OrganizationUserStatusType.Confirmed;
-            })
+            .WithOrganizationUser(status: OrganizationUserStatusType.Confirmed)
             .BuildAsync();
 
         var client = testData.Factory.CreateClient(new WebApplicationFactoryClientOptions
@@ -323,10 +310,7 @@ public class ExternalCallbackEmailMatchedUserTests
         var testData = await new SsoTestDataBuilder()
             .WithSsoConfig()
             .WithUser()
-            .WithOrganizationUser(orgUser =>
-            {
-                orgUser.Status = OrganizationUserStatusType.Accepted;
-            })
+            .WithOrganizationUser(status: OrganizationUserStatusType.Accepted)
             .BuildAsync();
 
         var client = testData.Factory.CreateClient(new WebApplicationFactoryClientOptions

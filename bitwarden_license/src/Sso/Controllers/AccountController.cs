@@ -4,6 +4,7 @@ using Bit.Core.AdminConsole.Entities;
 using Bit.Core.AdminConsole.Enums;
 using Bit.Core.AdminConsole.OrganizationFeatures.OrganizationUsers.InviteUsers;
 using Bit.Core.AdminConsole.OrganizationFeatures.OrganizationUsers.InviteUsers.Models;
+using Bit.Core.AdminConsole.OrganizationFeatures.OrganizationUsers.JitProvisioning;
 using Bit.Core.AdminConsole.OrganizationFeatures.Policies;
 using Bit.Core.Auth.Entities;
 using Bit.Core.Auth.Enums;
@@ -27,6 +28,7 @@ using Bit.Sso.Exceptions;
 using Bit.Sso.Models;
 using Bit.Sso.Utilities;
 using Bit.Sso.Utilities.Saml2;
+using Bitwarden.Server.Sdk.Features;
 using Duende.IdentityModel;
 using Duende.IdentityServer;
 using Duende.IdentityServer.Services;
@@ -64,6 +66,8 @@ public class AccountController : Controller
     private readonly ISendOrganizationInvitesCommand _sendOrganizationInvitesCommand;
     private readonly IReservePrivilegedControlsSeatsCommand _reservePrivilegedControlsSeatsCommand;
     private readonly ISendPrivilegedControlsSeatNeededEmailCommand _sendPrivilegedControlsSeatNeededEmailCommand;
+    private readonly IJitProvisionOrganizationUserCommand _jitProvisionOrganizationUserCommand;
+    private readonly IFeatureService _featureService;
 
     public AccountController(
         IAuthenticationSchemeProvider schemeProvider,
@@ -87,7 +91,9 @@ public class AccountController : Controller
         IRegisterUserCommand registerUserCommand,
         ISendOrganizationInvitesCommand sendOrganizationInvitesCommand,
         IReservePrivilegedControlsSeatsCommand reservePrivilegedControlsSeatsCommand,
-        ISendPrivilegedControlsSeatNeededEmailCommand sendPrivilegedControlsSeatNeededEmailCommand)
+        ISendPrivilegedControlsSeatNeededEmailCommand sendPrivilegedControlsSeatNeededEmailCommand,
+        IJitProvisionOrganizationUserCommand jitProvisionOrganizationUserCommand,
+        IFeatureService featureService)
     {
         _schemeProvider = schemeProvider;
         _clientStore = clientStore;
@@ -111,6 +117,8 @@ public class AccountController : Controller
         _sendOrganizationInvitesCommand = sendOrganizationInvitesCommand;
         _reservePrivilegedControlsSeatsCommand = reservePrivilegedControlsSeatsCommand;
         _sendPrivilegedControlsSeatNeededEmailCommand = sendPrivilegedControlsSeatNeededEmailCommand;
+        _jitProvisionOrganizationUserCommand = jitProvisionOrganizationUserCommand;
+        _featureService = featureService;
     }
 
     [HttpGet]
@@ -175,7 +183,7 @@ public class AccountController : Controller
     [HttpGet]
     public async Task<IActionResult> LoginAsync(string returnUrl)
     {
-        var context = await _interaction.GetAuthorizationContextAsync(returnUrl);
+        var context = await _interaction.GetAuthorizationContextAsync(returnUrl, HttpContext.RequestAborted);
 
         // FIXME: Update this file to be null safe and then delete the line below
 #nullable disable
@@ -427,7 +435,7 @@ public class AccountController : Controller
 #nullable restore
 
         // Check if external login is in the context of an OIDC request
-        var context = await _interaction.GetAuthorizationContextAsync(returnUrl);
+        var context = await _interaction.GetAuthorizationContextAsync(returnUrl, HttpContext.RequestAborted);
         if (context != null)
         {
             if (IsNativeClient(context))
@@ -771,33 +779,51 @@ public class AccountController : Controller
         //-----------------------------------------------------------------
         if (possibleOrgUser == null)
         {
-            possibleOrgUser = new OrganizationUser
+            if (_featureService.IsEnabled(FeatureFlagKeys.SsoJitProvisionValidOrgUser))
             {
-                OrganizationId = organization.Id,
-                UserId = newUser.Id,
-                Type = OrganizationUserType.User,
-                Status = OrganizationUserStatusType.Invited
-            };
-            await _organizationUserRepository.CreateAsync(possibleOrgUser);
+                possibleOrgUser = await _jitProvisionOrganizationUserCommand.RunAsync(organization.Id, email);
+            }
+            else
+            {
+                possibleOrgUser = new OrganizationUser
+                {
+                    OrganizationId = organization.Id,
+                    UserId = newUser.Id,
+                    Type = OrganizationUserType.User,
+                    Status = OrganizationUserStatusType.Invited
+                };
+                await _organizationUserRepository.CreateAsync(possibleOrgUser);
+            }
         }
 
         //-----------------------------------------------------------------
         // Scenario 3: There is already an existing OrganizationUser
-        // That was established through an invitation OR was staged by admin. We just need to
-        // update the UserId now that we have created a User record.
+        // That was established through an invitation OR was staged by admin. Staged rows are
+        // promoted to Invited, and the row is left without a UserId (the flag-off path still sets it).
         //-----------------------------------------------------------------
         else
         {
+            var ssoJitProvisionValidOrgUserEnabled = _featureService.IsEnabled(FeatureFlagKeys.SsoJitProvisionValidOrgUser);
 
             if (possibleOrgUser.Status == OrganizationUserStatusType.Staged)
             {
                 // The Password Manager member seat was checked up front, before user creation, so it is safe to
                 // consume it here. If the Privileged Controls seat reservation failed, AccessPam was set to false on
                 // possibleOrgUser in memory, and the ReplaceAsync below saves that change.
-                possibleOrgUser.Status = OrganizationUserStatusType.Invited;
+                if (ssoJitProvisionValidOrgUserEnabled)
+                {
+                    possibleOrgUser.Invite();
+                }
+                else
+                {
+                    possibleOrgUser.Status = OrganizationUserStatusType.Invited;
+                }
             }
 
-            possibleOrgUser.UserId = newUser.Id;
+            if (!ssoJitProvisionValidOrgUserEnabled)
+            {
+                possibleOrgUser.UserId = newUser.Id;
+            }
             possibleOrgUser.RevisionDate = DateTime.UtcNow;
             await _organizationUserRepository.ReplaceAsync(possibleOrgUser);
 
@@ -876,6 +902,7 @@ public class AccountController : Controller
     {
         await EnsureSeatAvailableAsync(organization);
 
+        var ssoJitProvisionValidOrgUserEnabled = _featureService.IsEnabled(FeatureFlagKeys.SsoJitProvisionValidOrgUser);
         var previousStatus = orgUser.Status;
         var previousRevisionDate = orgUser.RevisionDate;
         var previousAccessPam = orgUser.AccessPam;
@@ -890,8 +917,15 @@ public class AccountController : Controller
             }
         }
 
-        orgUser.Status = OrganizationUserStatusType.Invited;
-        orgUser.RevisionDate = DateTime.UtcNow;
+        if (ssoJitProvisionValidOrgUserEnabled)
+        {
+            orgUser.Invite();
+        }
+        else
+        {
+            orgUser.Status = OrganizationUserStatusType.Invited;
+            orgUser.RevisionDate = DateTime.UtcNow;
+        }
         await _organizationUserRepository.ReplaceAsync(orgUser);
 
         try
@@ -909,7 +943,14 @@ public class AccountController : Controller
             // "accept your invite" redirect for an invite that was never delivered.
             _logger.LogError(e, "Failed to send org invite for SSO Staged org user promotion");
 
-            orgUser.Status = previousStatus;
+            if (ssoJitProvisionValidOrgUserEnabled)
+            {
+                orgUser.RevertInvite();
+            }
+            else
+            {
+                orgUser.Status = previousStatus;
+            }
             orgUser.RevisionDate = previousRevisionDate;
             orgUser.AccessPam = previousAccessPam;
             await _organizationUserRepository.ReplaceAsync(orgUser);
@@ -1176,7 +1217,7 @@ public class AccountController : Controller
     private async Task<(string, string, string)> GetLoggedOutDataAsync(string logoutId)
     {
         // Get context information (client name, post logout redirect URI and iframe for federated signout)
-        var logout = await _interaction.GetLogoutContextAsync(logoutId);
+        var logout = await _interaction.GetLogoutContextAsync(logoutId, HttpContext.RequestAborted);
         string externalAuthenticationScheme = null;
         if (User?.Identity.IsAuthenticated == true)
         {
@@ -1193,7 +1234,7 @@ public class AccountController : Controller
                         // If there's no current logout context, we need to create one
                         // this captures necessary info from the current logged in user
                         // before we signout and redirect away to the external IdP for signout
-                        logoutId = await _interaction.CreateLogoutContextAsync();
+                        logoutId = await _interaction.CreateLogoutContextAsync(HttpContext.RequestAborted);
                     }
 
                     externalAuthenticationScheme = idp;
